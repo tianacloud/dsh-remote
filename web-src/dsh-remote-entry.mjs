@@ -2536,9 +2536,26 @@ async function runRemoteSession(container, tianaContext, shellUI, options = {}) 
       leg = await tunnel.connect(false, { allowStandby: true });
       const w = leg.welcomeMsg || {};
 
+      if (w.policyOwnerMismatch === true) {
+        leg.ws.close();
+        await new Promise((resolve) => {
+          shellUI.showPolicyOwnerMismatch({
+            webId,
+            tenantId: identity.tenantId,
+            ownerUserId: identity.ownerUserId,
+            policyOwnerUserId: w.policyOwnerUserId || '',
+            onRetry: resolve,
+          });
+          const timer = setTimeout(resolve, 10_000);
+          signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+        if (signal.aborted) return;
+        continue;
+      }
+
       if (w.paired === false) {
         offlineBackoffIdx = 0;
-        shellUI.showOnboarding({ webId, tenantId: identity.tenantId });
+        shellUI.showOnboarding({ webId, tenantId: identity.tenantId, ownerUserId: identity.ownerUserId });
         const detected = await new Promise((resolve) => {
           let done = false;
           const finish = (info) => {
@@ -2585,6 +2602,7 @@ async function runRemoteSession(container, tianaContext, shellUI, options = {}) 
         shellUI.showHostOffline({
           webId,
           tenantId: identity.tenantId,
+          ownerUserId: identity.ownerUserId,
           hostId: identity.hostId,
           hostName: identity.hostName,
         });

@@ -15,7 +15,7 @@ import {
   readRuntimeInfo,
   resolveDshHome,
 } from './state.js';
-import { bindTianaRemoteWeb, getTianaStatus, tianaBinary } from './tiana-cli.js';
+import { bindTianaRemoteWeb, getTianaStatus, syncCloudWebApp, tianaBinary } from './tiana-cli.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -498,6 +498,7 @@ export async function runConnect(options = {}, deps = {}) {
     } catch {
       existingState = null;
     }
+    const requestedOwnerUserId = String(options.owner || options.user || options.expectedOwnerUserId || '').trim();
     const canReuseSameConfig = Boolean(
       !options.forceRebind &&
       !options.rebind &&
@@ -508,6 +509,7 @@ export async function runConnect(options = {}, deps = {}) {
       existingState?.web?.id === webId &&
       existingState?.e2ee?.secret &&
       existingState?.web?.endpoint &&
+      (!requestedOwnerUserId || existingState?.owner?.userId === requestedOwnerUserId) &&
       (!localHost.hostId || localHost.hostId === existingState?.host?.hostId),
     );
     if (!canReuseSameConfig && !options.forceRebind) {
@@ -568,6 +570,7 @@ export async function runConnect(options = {}, deps = {}) {
     state = await bindFn({
       webId,
       spaceId: options.space,
+      expectedOwnerUserId: options.owner || options.user || options.expectedOwnerUserId,
       hostName: options.hostName,
       rebind: Boolean(options.rebind),
       forceRebind: Boolean(options.forceRebind),
@@ -578,6 +581,19 @@ export async function runConnect(options = {}, deps = {}) {
       tianaBin,
       log,
     });
+    if (options.syncWeb) {
+      const syncFn = deps.syncCloudWebApp ?? syncCloudWebApp;
+      await syncFn({
+        statePath: options.statePath,
+        webId: state.web.id,
+        spaceId: state.owner?.tenantId || options.space,
+        expectedOwnerUserId: state.owner?.userId,
+        force: true,
+        syncRelay: Boolean(options.syncRelay),
+        tianaBin,
+        log,
+      });
+    }
   }
 
   // Step 6: Verify local DSH liveness (PID + real health probe) and start if needed

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +7,31 @@ const projectRoot = fileURLToPath(new URL('..', import.meta.url));
 const webSource = join(projectRoot, 'web-src');
 const MAX_BYTES = 200 * 1024;
 const REQUIRED_MODULES = ['dsh-remote-entry.mjs', 'dsh-remote-sw.js', 'shell-ui.js'];
+export const PACKAGE_VERSION = JSON.parse(readFileSync(join(projectRoot, 'package.json'), 'utf8')).version || '0.0.0';
+
+/**
+ * Compute a deterministic fingerprint of the local web-src bundle without writing to disk.
+ * Used to detect whether a cloud .tweb app needs to be republished after a plugin/CLI upgrade.
+ */
+export function computeWebShellSourceFingerprint() {
+  const hash = createHash('sha256');
+  hash.update(`version:${PACKAGE_VERSION}\n`);
+  const modules = readdirSync(webSource, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && /\.(mjs|js)$/u.test(entry.name))
+    .map((entry) => entry.name)
+    .sort();
+  for (const file of modules) {
+    hash.update(`file:${file}\n`);
+    hash.update(readFileSync(join(webSource, file)));
+    hash.update('\n');
+  }
+  hash.update('file:icon.svg\n');
+  hash.update(readFileSync(join(projectRoot, 'icon.svg')));
+  return {
+    shellVersion: PACKAGE_VERSION,
+    sourceSha256: hash.digest('hex'),
+  };
+}
 
 function compactModuleSource(source) {
   const out = [];
@@ -64,6 +90,7 @@ export function buildWebDist({ outDir, config = {}, clean = true } = {}) {
     defaultHostId: config.defaultHostId || '',
     appTitle: config.appTitle || 'dsh-tiana-remote',
     localRelayUrl: config.localRelayUrl || '',
+    shellVersion: PACKAGE_VERSION,
   };
   writeFileSync(join(output, 'remote-config.json'), JSON.stringify(finalConfig) + '\n');
   const files = [...modules, 'icon.svg', 'remote-config.json'];
@@ -71,7 +98,21 @@ export function buildWebDist({ outDir, config = {}, clean = true } = {}) {
   if (totalBytes >= MAX_BYTES) {
     throw new Error(`The DSH Remote shell must be smaller than 200 KiB (got ${totalBytes} bytes)`);
   }
-  return { outDir: output, fileCount: files.length, totalBytes, files, config: finalConfig };
+  const bundleHash = createHash('sha256');
+  for (const file of files) {
+    bundleHash.update(`file:${file}\n`);
+    bundleHash.update(readFileSync(join(output, file)));
+    bundleHash.update('\n');
+  }
+  return {
+    outDir: output,
+    fileCount: files.length,
+    totalBytes,
+    files,
+    config: finalConfig,
+    shellVersion: PACKAGE_VERSION,
+    bundleSha256: bundleHash.digest('hex'),
+  };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

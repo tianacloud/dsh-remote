@@ -20,7 +20,7 @@ import {
   saveRemoteState,
   withStateLock,
 } from './src/state.js';
-import { clearRemotePolicyIfOwned, formatTianaAccount, getTianaStatus, provisionTianaRemote } from './src/tiana-cli.js';
+import { clearRemotePolicyIfOwned, formatTianaAccount, getTianaStatus, provisionTianaRemote, syncCloudWebApp } from './src/tiana-cli.js';
 
 function parseArgs(argv) {
   const positionals = [];
@@ -61,6 +61,7 @@ Usage:
     --host-name <name>            Override display name
     --rebind                      Rebind without prompt if app is bound to another offline machine
     --force-rebind                Force takeover even if an active host is online (rotates registrationKey)
+    --sync-web                    Also rebuild & publish the latest cloud .tweb Web app after binding
     --no-start                    Do not auto-start local DSH
     --no-open                     Do not auto-open browser
     --no-clipboard                Do not copy pairing key to clipboard
@@ -85,6 +86,13 @@ Usage:
   dsh-remote start --port <port>  Attach standalone HostBridge to a local DSH port
     Set DSH_LAUNCH_TOKEN in the environment to authenticate to local DSH.
 
+  dsh-remote sync-web [options]   Publish the latest .tweb Web app (and optional Relay) to Tiana Cloud
+    --app <id>                    Target Web App ID (defaults to local bound app)
+    --space <spaceId>             Target Tiana Space ID (auto-switches if needed)
+    --owner <userId>              Expected Tiana Owner User ID
+    --with-relay                  Also sync & publish the bound Relay Function if changed
+    --force                       Force republish even if local Web shell fingerprint matches
+    --json                        Print JSON summary to stdout
   dsh-remote build-web [outDir]   Build the static .tweb bundle locally
 `);
 }
@@ -100,11 +108,14 @@ async function cmdConnect(flags) {
     app: typeof flags.app === 'string' ? flags.app : undefined,
     web: typeof flags.web === 'string' ? flags.web : undefined,
     space: typeof flags.space === 'string' ? flags.space : undefined,
+    owner: typeof flags.owner === 'string' ? flags.owner : (typeof flags.user === 'string' ? flags.user : undefined),
     profile: typeof flags.profile === 'string' ? flags.profile : undefined,
     port: typeof flags.port === 'string' ? flags.port : undefined,
     hostName: typeof flags['host-name'] === 'string' ? flags['host-name'] : undefined,
     rebind: Boolean(flags.rebind),
     forceRebind: Boolean(flags['force-rebind']),
+    syncWeb: Boolean(flags['sync-web']),
+    syncRelay: Boolean(flags['with-relay']),
     noStart: Boolean(flags['no-start']),
     noOpen: Boolean(flags['no-open']),
     noClipboard: Boolean(flags['no-clipboard']),
@@ -409,6 +420,26 @@ function cmdBuildWeb(rest) {
   console.log(`[dsh-remote] Built web dist at ${res.outDir}: ${res.fileCount} files, ${(res.totalBytes / 1024).toFixed(1)} KiB`);
 }
 
+async function cmdSyncWeb(flags) {
+  const result = await syncCloudWebApp({
+    webId: typeof flags.app === 'string' ? flags.app : (typeof flags.web === 'string' ? flags.web : undefined),
+    spaceId: typeof flags.space === 'string' ? flags.space : undefined,
+    expectedOwnerUserId: typeof flags.owner === 'string' ? flags.owner : (typeof flags.user === 'string' ? flags.user : undefined),
+    syncRelay: Boolean(flags['with-relay'] || flags.relay),
+    force: Boolean(flags.force),
+    log: flags.json ? (...args) => console.error(...args) : console.log,
+  });
+  if (flags.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (result.skipped && result.reason === 'up_to_date') {
+    console.log(`[dsh-remote] Cloud Web app ${result.webId} is already up to date (v${result.shellVersion}). Pass --force to republish.`);
+    return;
+  }
+  console.log(`[dsh-remote] Cloud Web app ${result.webId} synced to v${result.shellVersion}${result.relaySynced ? ' (including Relay Function)' : ''}.`);
+}
+
 async function main() {
   const { command, rest, flags } = parseArgs(process.argv.slice(2));
   if (flags.help || flags.h || command === 'help') {
@@ -443,6 +474,10 @@ async function main() {
       break;
     case 'share':
       throw new Error('Shared viewer access is disabled. Only the configured DSH owner can connect.');
+    case 'sync-web':
+    case 'update-web':
+      await cmdSyncWeb(flags);
+      break;
     case 'build-web':
       cmdBuildWeb(rest);
       break;

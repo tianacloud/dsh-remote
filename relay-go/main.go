@@ -883,10 +883,30 @@ type relayHub struct {
 	unauthTimeout time.Duration
 	peers         chan struct{}
 	clients       chan struct{}
-	mu            sync.RWMutex
-	hosts         map[string]*hostEntry
-	allClients    map[uint32]*clientSession
-	nextSID       atomic.Uint64
+	mu                 sync.RWMutex
+	hosts              map[string]*hostEntry
+	allClients         map[uint32]*clientSession
+	observedAppOwnerID string
+	observedTenantID   string
+	observedWebID      string
+	nextSID            atomic.Uint64
+}
+
+func (h *relayHub) observeAppOwner(caller callerIdentity) {
+	if !caller.IsAppOwner() || caller.AppOwnerID == "" || caller.TenantID == "" || caller.WebID == "" {
+		return
+	}
+	h.mu.Lock()
+	h.observedAppOwnerID = caller.AppOwnerID
+	h.observedTenantID = caller.TenantID
+	h.observedWebID = caller.WebID
+	h.mu.Unlock()
+}
+
+func (h *relayHub) observedAppOwnerSnapshot() (string, string, string) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.observedAppOwnerID, h.observedTenantID, h.observedWebID
 }
 
 func newRelayHub(access relayAccess) *relayHub {
@@ -1528,6 +1548,9 @@ func (h *relayHub) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	if caller.IsAppOwner() && (pol.Access.WebID == "" || caller.WebID == pol.Access.WebID) {
+		h.observeAppOwner(caller)
+	}
 
 	if !pol.Paired {
 		if !caller.IsAppOwner() || caller.WebID == "" {
@@ -1546,10 +1569,29 @@ func (h *relayHub) handleClientWS(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		if origin != pol.Access.Origin ||
-			caller.UserID != pol.Access.OwnerUserID ||
 			caller.TenantID != pol.Access.OwnerTenantID ||
 			caller.WebID != pol.Access.WebID ||
 			(caller.AppOwnerID != "" && !caller.IsAppOwner()) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if caller.UserID != pol.Access.OwnerUserID {
+			if caller.IsAppOwner() && isWebSocketUpgrade(r) {
+				if conn, err := acceptWebSocketWithQueue(w, r, 4, maxQueuedBytes, h.sessionMaxAge); err == nil {
+					sendClientControl(conn, map[string]any{
+						"type":                "welcome",
+						"paired":              true,
+						"policyOwnerMismatch": true,
+						"policyOwnerUserId":   pol.Access.OwnerUserID,
+						"appOwnerUserId":      caller.AppOwnerID,
+						"hostConnected":       false,
+						"selectedHostId":      "",
+						"hosts":               []any{},
+					})
+					conn.close(4003, "policy owner mismatch")
+				}
+				return
+			}
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -1754,10 +1796,16 @@ func (h *relayHub) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid policy"})
 		return
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	resp := map[string]any{
 		"ok":     true,
 		"paired": pol.Paired,
-	})
+	}
+	if appOwnerID, tenantID, webID := h.observedAppOwnerSnapshot(); appOwnerID != "" {
+		resp["verifiedAppOwnerId"] = appOwnerID
+		resp["verifiedTenantId"] = tenantID
+		resp["verifiedWebId"] = webID
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (h *relayHub) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -1774,11 +1822,26 @@ func (h *relayHub) handleStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	if pol.Access.WebID == "" || caller.WebID == pol.Access.WebID {
+		h.observeAppOwner(caller)
+	}
 	if pol.Paired {
-		if caller.UserID != pol.Access.OwnerUserID ||
-			caller.TenantID != pol.Access.OwnerTenantID ||
+		if caller.TenantID != pol.Access.OwnerTenantID ||
 			(pol.Access.WebID != "" && caller.WebID != pol.Access.WebID) {
 			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if caller.UserID != pol.Access.OwnerUserID {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":                  true,
+				"paired":              true,
+				"policyOwnerMismatch": true,
+				"policyOwnerUserId":   pol.Access.OwnerUserID,
+				"appOwnerUserId":      caller.AppOwnerID,
+				"hostConnected":       false,
+				"webId":               pol.Access.WebID,
+				"updatedAt":           pol.Access.UpdatedAt,
+			})
 			return
 		}
 		hostName := pol.Access.HostName
@@ -1829,6 +1892,9 @@ func (h *relayHub) handleHostStatus(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
+		if pol.Access.WebID == "" || caller.WebID == pol.Access.WebID {
+			h.observeAppOwner(caller)
+		}
 		if pol.Paired {
 			if caller.UserID != pol.Access.OwnerUserID ||
 				caller.TenantID != pol.Access.OwnerTenantID ||
@@ -1861,15 +1927,22 @@ func (h *relayHub) handleHostStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	appOwnerID, observedTenantID, observedWebID := h.observedAppOwnerSnapshot()
 	if !pol.Paired {
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		resp := map[string]any{
 			"ok":            true,
 			"paired":        false,
 			"hostConnected": false,
 			"hostId":        "",
 			"hostName":      "",
 			"updatedAt":     "",
-		})
+		}
+		if appOwnerID != "" {
+			resp["verifiedAppOwnerId"] = appOwnerID
+			resp["verifiedTenantId"] = observedTenantID
+			resp["verifiedWebId"] = observedWebID
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 		return
 	}
 
@@ -1881,14 +1954,20 @@ func (h *relayHub) handleHostStatus(w http.ResponseWriter, r *http.Request) {
 	if hostName == "" {
 		hostName = pol.Access.HostID
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	resp := map[string]any{
 		"ok":            true,
 		"paired":        true,
 		"hostConnected": connected,
 		"hostId":        pol.Access.HostID,
 		"hostName":      hostName,
 		"updatedAt":     pol.Access.UpdatedAt,
-	})
+	}
+	if appOwnerID != "" {
+		resp["verifiedAppOwnerId"] = appOwnerID
+		resp["verifiedTenantId"] = observedTenantID
+		resp["verifiedWebId"] = observedWebID
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func newMux(hub *relayHub) *http.ServeMux {

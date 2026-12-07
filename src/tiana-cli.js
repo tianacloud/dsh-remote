@@ -5,12 +5,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { buildWebDist } from '../scripts/build-web-dist.mjs';
+import { buildWebDist, computeWebShellSourceFingerprint } from '../scripts/build-web-dist.mjs';
 import {
   defaultHostIdentity,
   DEFAULT_STUN_URLS,
   detectLocalRunningHost,
   ensureE2eeConfig,
+  formatFsStepError,
   formatLocalHostConflictError,
   generateE2eeSecret,
   isRemoteConfigured,
@@ -286,10 +287,28 @@ export async function getFunctionParameters(functionId, options = {}) {
 
 export async function setFunctionParameters(functionId, paramsObj, options = {}) {
   const { status = null, webId = '', ...cliOpts } = options;
-  const temp = mkdtempSync(join(tmpdir(), 'dsh-remote-params-'));
+  const baseTmpDir = tmpdir();
+  let temp;
+  try {
+    temp = mkdtempSync(join(baseTmpDir, 'dsh-remote-params-'));
+  } catch (err) {
+    throw formatFsStepError(err, {
+      step: `更新云端函数参数 DSH_REMOTE_POLICY (${functionId})：创建临时目录`,
+      targetPath: baseTmpDir,
+      isTemp: true,
+    });
+  }
   try {
     const paramsFile = join(temp, 'parameters.json');
-    writeFileSync(paramsFile, `${JSON.stringify(paramsObj, null, 2)}\n`, { mode: 0o600 });
+    try {
+      writeFileSync(paramsFile, `${JSON.stringify(paramsObj, null, 2)}\n`, { mode: 0o600 });
+    } catch (err) {
+      throw formatFsStepError(err, {
+        step: `更新云端函数参数 DSH_REMOTE_POLICY (${functionId})：写入临时参数文件`,
+        targetPath: paramsFile,
+        isTemp: true,
+      });
+    }
     try {
       return await runTianaJSON([
         'function', 'parameters', 'set',
@@ -588,6 +607,7 @@ export async function probeRelayHostStatus(fnUrl, token, {
     hostId: body?.hostId || existingPolicy?.hostId || '',
     hostName: body?.hostName || existingPolicy?.hostName || '',
     updatedAt: body?.updatedAt || existingPolicy?.updatedAt || '',
+    verifiedAppOwnerId: normalizeIdentityValue(body?.verifiedAppOwnerId),
   };
 }
 
@@ -828,13 +848,90 @@ export function formatTianaSpace(statusOrSpace) {
   return parts.join(' / ') || '(unknown)';
 }
 
-function buildConnectRetryCommand({ webId = '', spaceId = '', rebind = false, forceRebind = false } = {}) {
+function buildConnectRetryCommand({ webId = '', spaceId = '', ownerUserId = '', rebind = false, forceRebind = false } = {}) {
   const parts = ['npx', '--yes', '@tianacloud/dsh-remote@latest', 'connect'];
   if (webId) parts.push('--app', webId);
   if (spaceId) parts.push('--space', spaceId);
+  if (ownerUserId) parts.push('--owner', ownerUserId);
   if (rebind) parts.push('--rebind');
   if (forceRebind) parts.push('--force-rebind');
   return parts.join(' ');
+}
+
+export function buildOwnerMismatchError({
+  expectedOwnerUserId = '',
+  source = 'cli_flag',
+  webId = '',
+  spaceId = '',
+  status = null,
+  rebind = false,
+  forceRebind = false,
+} = {}) {
+  const accountFull = formatTianaAccount(status, { includeUserId: true });
+  const accountShort = formatTianaAccount(status, { includeUserId: false });
+  const spaceText = formatTianaSpace(status);
+  const targetSpaceId = normalizeIdentityValue(spaceId) || normalizeIdentityValue(status?.space?.tenant_id) || normalizeIdentityValue(status?.user?.tenant_id);
+  const sourceLabel = source === 'relay_gateway'
+    ? '云端网关验证的应用所有者 (Tiana-Caller-App-Owner-Id)'
+    : (source === 'cloud_policy'
+      ? '云端当前已绑定的 Owner (DSH_REMOTE_POLICY)'
+      : 'Web 页面登录账号 (--owner)');
+  const retryCmd = buildConnectRetryCommand({
+    webId,
+    spaceId: targetSpaceId,
+    ownerUserId: source === 'cli_flag' ? expectedOwnerUserId : '',
+    rebind,
+    forceRebind,
+  });
+
+  const lines = [
+    '当前本机 Tiana CLI 登录账号与目标应用期望的账号不一致，已中止绑定。',
+    `当前本机 CLI 账号：${accountFull}`,
+    `当前空间：${spaceText}`,
+    ...(webId ? [`目标 Web 应用：${webId}`] : []),
+    `期望账号（${sourceLabel}）：${expectedOwnerUserId}`,
+    '',
+    '下一步指引（任选其一）：',
+    `1. 在本机 CLI 切换账号（使用目标账号绑定）：运行 \`tiana logout && tiana login\` 登录目标账号后，重试：${retryCmd}`,
+    `2. 在 Web 端切换账号（使用当前 CLI 账号 "${accountShort}" 绑定）：在浏览器退出当前 Tiana 账号并切换登录为 "${accountShort}"，刷新应用页面后重新复制绑定/换绑命令。`,
+  ];
+
+  const err = new Error(lines.join('\n'));
+  err.code = 'OWNER_MISMATCH';
+  err.expectedOwnerUserId = expectedOwnerUserId;
+  err.actualUserId = normalizeIdentityValue(status?.user?.user_id);
+  err.mismatchSource = source;
+  return err;
+}
+
+function isPersonalDefaultSpace(status) {
+  return status?.space?.is_default === true &&
+    normalizeIdentityValue(status?.space?.role) === 'tenant_owner';
+}
+
+export function buildSharedSpaceOwnerProofError({
+  webId = '',
+  spaceId = '',
+  status = null,
+  webEndpoint = '',
+} = {}) {
+  const accountFull = formatTianaAccount(status, { includeUserId: true });
+  const spaceText = formatTianaSpace(status);
+  const lines = [
+    '共享空间中平台接口未返回应用所有者 (owner_id)，已拒绝仅凭空间管理权限 (can_manage) 绑定，以防误绑导致应用所有者被锁死。',
+    `当前本机 CLI 账号：${accountFull}`,
+    `当前空间：${spaceText}`,
+    ...(webId ? [`目标 Web 应用：${webId}${webEndpoint ? ` (${webEndpoint})` : ''}`] : []),
+    '',
+    '下一步指引：',
+    `1. 请使用该应用的所有者账号在浏览器中打开 ${webEndpoint || `目标 Web 应用 (${webId})`} 并保持页面开启（让云端 Relay 从 Tiana 网关自动验证应用所有者身份）。`,
+    '2. 确认本机 \`tiana status\` 登录的是同一所有者账号后，重新执行绑定命令。',
+  ];
+  const err = new Error(lines.join('\n'));
+  err.code = 'SHARED_SPACE_OWNER_PROOF_REQUIRED';
+  err.webId = webId;
+  err.spaceId = spaceId;
+  return err;
 }
 
 function formatAccessibleSpaceEntry(space, currentSpaceId = '') {
@@ -1333,6 +1430,18 @@ export async function bindTianaRemoteWeb(options = {}) {
   }
 
   let status = await getTianaStatus(cliOpts);
+  const expectedOwnerUserId = normalizeIdentityValue(options.expectedOwnerUserId || options.ownerUserId);
+  if (expectedOwnerUserId && status?.user?.user_id && status.user.user_id !== expectedOwnerUserId) {
+    throw buildOwnerMismatchError({
+      expectedOwnerUserId,
+      source: 'cli_flag',
+      webId,
+      spaceId: options.spaceId,
+      status,
+      rebind: Boolean(options.rebind),
+      forceRebind: Boolean(options.forceRebind),
+    });
+  }
   if (options.spaceId && status.user.tenant_id !== options.spaceId) {
     log(`[dsh-remote] Switching Tiana space to ${options.spaceId}...`);
     try {
@@ -1499,6 +1608,7 @@ export async function bindTianaRemoteWeb(options = {}) {
     // Strictly read fresh existing function parameters (NEVER swallow failure!)
     const existingParams = await getFunctionParameters(fnId, { status, webId, ...cliOpts });
     const existingPolicy = parsePolicyFromParameters(existingParams);
+    const existingPolicyOwner = normalizeIdentityValue(existingPolicy?.ownerUserId);
 
     const pendingBind = prevState.pendingBind?.functionId === fnId && prevState.pendingBind?.webId === webId
       ? prevState.pendingBind
@@ -1539,6 +1649,55 @@ export async function bindTianaRemoteWeb(options = {}) {
       } catch (err) {
         log(`[dsh-remote] Warning: /host-status preflight check failed (${err instanceof Error ? err.message : String(err)}); continuing with policy verification.`);
       }
+    }
+
+    const verifiedAppOwnerId = normalizeIdentityValue(
+      hostStatus?.verifiedAppOwnerId || healthResult?.verifiedAppOwnerId,
+    );
+    const webOwnerId = normalizeIdentityValue(webApp?.owner_id);
+    const callerIsVerifiedAppOwner = Boolean(
+      (webOwnerId && webOwnerId === status.user.user_id) ||
+      (verifiedAppOwnerId && verifiedAppOwnerId === status.user.user_id),
+    );
+
+    if (verifiedAppOwnerId && status?.user?.user_id && verifiedAppOwnerId !== status.user.user_id) {
+      throw buildOwnerMismatchError({
+        expectedOwnerUserId: verifiedAppOwnerId,
+        source: 'relay_gateway',
+        webId,
+        spaceId: options.spaceId || targetTenantId,
+        status,
+        rebind: Boolean(options.rebind),
+        forceRebind: Boolean(options.forceRebind),
+      });
+    }
+
+    if (existingPolicyOwner && status?.user?.user_id && existingPolicyOwner !== status.user.user_id) {
+      // Only allow the platform-verified real AppOwner with --force-rebind to recover a
+      // legacy/corrupted policy that was previously overwritten by another user.
+      if (!(options.forceRebind && callerIsVerifiedAppOwner)) {
+        throw buildOwnerMismatchError({
+          expectedOwnerUserId: existingPolicyOwner,
+          source: 'cloud_policy',
+          webId,
+          spaceId: options.spaceId || targetTenantId,
+          status,
+          rebind: Boolean(options.rebind),
+          forceRebind: Boolean(options.forceRebind),
+        });
+      }
+      log(`[dsh-remote] Recovering mismatched cloud policy owner (${existingPolicyOwner}) as verified AppOwner (${status.user.user_id})...`);
+    }
+
+    // Strict TLA+ V2 invariant: in a shared space when MGR omits owner_id, NEVER trust
+    // can_manage alone — require platform/gateway-verified AppOwner proof.
+    if (!webOwnerId && !isPersonalDefaultSpace(status) && !callerIsVerifiedAppOwner) {
+      throw buildSharedSpaceOwnerProofError({
+        webId,
+        spaceId: options.spaceId || targetTenantId,
+        status,
+        webEndpoint: webUrl?.href || '',
+      });
     }
 
     if (hostStatus?.hostConnected === true) {
@@ -2103,18 +2262,37 @@ export async function republishWebShell(state, { log = console.log, ...cliOpts }
     throw new Error('Remote web app is not configured.');
   }
   const webId = state.web.id;
-  const distTemp = mkdtempSync(join(tmpdir(), 'dsh-remote-web-republish-'));
+  const baseTmpDir = tmpdir();
+  let distTemp;
   try {
-    const built = buildWebDist({
-      outDir: distTemp,
-      config: {
-        functionId: state.function.id,
-        webId,
-        defaultHostId: state.host?.hostId || '',
-        appTitle: `${state.web.name || DEFAULT_WEB_NAME} · ${state.host?.hostName || state.host?.hostId || 'DSH'}`,
-      },
+    distTemp = mkdtempSync(join(baseTmpDir, 'dsh-remote-web-republish-'));
+  } catch (err) {
+    throw formatFsStepError(err, {
+      step: `更新云端 Web 应用 (${webId})：创建临时构建目录`,
+      targetPath: baseTmpDir,
+      isTemp: true,
     });
-    log(`[dsh-remote] Rebuilt .tweb bundle (${built.fileCount} files, ${(built.totalBytes / 1024).toFixed(1)} KiB). Publishing...`);
+  }
+  try {
+    let built;
+    try {
+      built = buildWebDist({
+        outDir: distTemp,
+        config: {
+          functionId: state.function.id,
+          webId,
+          defaultHostId: state.host?.hostId || '',
+          appTitle: `${state.web.name || DEFAULT_WEB_NAME} · ${state.host?.hostName || state.host?.hostId || 'DSH'}`,
+        },
+      });
+    } catch (err) {
+      throw formatFsStepError(err, {
+        step: `更新云端 Web 应用 (${webId})：写入临时 .tweb 构建产物`,
+        targetPath: distTemp,
+        isTemp: true,
+      });
+    }
+    log(`[dsh-remote] Rebuilt .tweb bundle v${built.shellVersion} (${built.fileCount} files, ${(built.totalBytes / 1024).toFixed(1)} KiB). Publishing...`);
     try {
       return await runTianaJSON(['web', 'publish', '--dir', distTemp, '--json', webId], { ...cliOpts, timeoutMs: 240_000 });
     } catch (err) {
@@ -2131,4 +2309,168 @@ export async function republishWebShell(state, { log = console.log, ...cliOpts }
   } finally {
     rmSync(distTemp, { recursive: true, force: true });
   }
+}
+
+/**
+ * Evergreen escape-hatch: whenever the backend/CLI has valid Tiana login & ownership
+ * permissions, push the latest local .tweb Web shell (and optionally Relay Function)
+ * to Tiana Cloud and record the published fingerprint in local state.json.
+ *
+ * In background `auto: true` mode, never mutates the user's active CLI space and
+ * returns a structured `{ synced: false, skipped: true, reason }` instead of throwing
+ * when logged out or when the CLI account/space does not match.
+ */
+export async function syncCloudWebApp(options = {}) {
+  const log = options.log ?? console.log;
+  const statePath = options.statePath;
+  const cliOpts = options.tianaBin ? { bin: options.tianaBin } : {};
+  const auto = Boolean(options.auto);
+  const force = Boolean(options.force);
+  const syncRelay = Boolean(options.syncRelay);
+
+  const rawState = loadRemoteState(statePath);
+  const state = rawState ? migrateRemoteState(rawState) : null;
+  const webId = normalizeIdentityValue(options.webId) || normalizeIdentityValue(state?.web?.id);
+  const targetSpaceId = normalizeIdentityValue(options.spaceId) || normalizeIdentityValue(state?.owner?.tenantId);
+  const expectedOwnerUserId = normalizeIdentityValue(options.expectedOwnerUserId || options.ownerUserId) ||
+    normalizeIdentityValue(state?.owner?.userId);
+
+  if (!webId) {
+    if (auto) return { synced: false, skipped: true, reason: 'not_configured' };
+    throw new Error('Remote Web app is not configured. Pass --app <webId> or bind a host first.');
+  }
+
+  const { shellVersion, sourceSha256 } = computeWebShellSourceFingerprint();
+  if (!force && !syncRelay && state?.web?.id === webId && state?.web?.shellSourceSha256 === sourceSha256) {
+    return {
+      synced: false,
+      skipped: true,
+      reason: 'up_to_date',
+      webId,
+      shellVersion,
+      shellSourceSha256: sourceSha256,
+    };
+  }
+
+  let status;
+  try {
+    status = await getTianaStatus(cliOpts);
+  } catch (err) {
+    if (auto) {
+      return { synced: false, skipped: true, reason: 'not_logged_in', webId, detail: err instanceof Error ? err.message : String(err) };
+    }
+    throw err;
+  }
+
+  if (expectedOwnerUserId && status.user.user_id !== expectedOwnerUserId) {
+    if (auto) {
+      return {
+        synced: false,
+        skipped: true,
+        reason: 'owner_mismatch',
+        webId,
+        expectedOwnerUserId,
+        actualUserId: status.user.user_id,
+      };
+    }
+    throw buildOwnerMismatchError({
+      expectedOwnerUserId,
+      source: options.expectedOwnerUserId || options.ownerUserId ? 'cli_flag' : 'cloud_policy',
+      webId,
+      spaceId: targetSpaceId,
+      status,
+    });
+  }
+
+  if (targetSpaceId && status.user.tenant_id !== targetSpaceId) {
+    if (auto) {
+      return {
+        synced: false,
+        skipped: true,
+        reason: 'space_mismatch',
+        webId,
+        expectedSpaceId: targetSpaceId,
+        actualSpaceId: status.user.tenant_id,
+      };
+    }
+    log(`[dsh-remote] Switching Tiana space to ${targetSpaceId}...`);
+    try {
+      await runTianaJSON(['space', 'switch', targetSpaceId, '--json'], cliOpts);
+    } catch (err) {
+      if (isTianaForbiddenError(err)) {
+        throw await buildSpaceSwitchForbiddenError(err, {
+          spaceId: targetSpaceId,
+          webId,
+          status,
+          cliOpts,
+        });
+      }
+      throw err;
+    }
+    status = await getTianaStatus(cliOpts);
+  }
+
+  requireTianaSpaceMatch(status, { webId });
+  const webApps = await listWebAppsForOwnership(webId, status, cliOpts);
+  const webApp = webApps.find((item) => item.id === webId);
+  if (!webApp) {
+    if (auto) return { synced: false, skipped: true, reason: 'web_not_found', webId };
+    throw webAppNotFound(webId, status);
+  }
+  const binding = await getWebBindingForOwnership(webId, status, cliOpts);
+  verifyWebAppOwnership(webApp, status, { binding, requireBindingProof: true });
+
+  const functionId = binding.functionInstanceIds[0] || normalizeIdentityValue(state?.function?.id);
+  if (!functionId) {
+    if (auto) return { synced: false, skipped: true, reason: 'missing_function', webId };
+    throw new Error(`Web app "${webId}" has no bound Relay Function.`);
+  }
+
+  let relaySynced = false;
+  if (syncRelay) {
+    await syncAndPublishRelayFunction(functionId, webId, { forcePublish: force, status, log, ...cliOpts });
+    relaySynced = true;
+  }
+
+  const targetState = {
+    web: {
+      id: webId,
+      name: webApp.name || state?.web?.name || DEFAULT_WEB_NAME,
+    },
+    function: { id: functionId },
+    host: {
+      hostId: state?.host?.hostId || '',
+      hostName: state?.host?.hostName || state?.host?.hostId || 'DSH',
+    },
+  };
+  const publishResult = await republishWebShell(targetState, { log, ...cliOpts });
+  const syncedAt = new Date().toISOString();
+
+  if (state?.web?.id === webId) {
+    await withStateLock(() => {
+      const latestRaw = loadRemoteState(statePath);
+      const latest = latestRaw ? migrateRemoteState(latestRaw) : null;
+      if (!latest || latest.web?.id !== webId) return;
+      latest.web = {
+        ...latest.web,
+        shellVersion,
+        shellSourceSha256: sourceSha256,
+        syncedAt,
+        lastPublish: publishResult,
+      };
+      saveRemoteState(latest, statePath, { preserveUpdatedAt: true });
+    }, statePath);
+  }
+
+  return {
+    synced: true,
+    skipped: false,
+    webId,
+    functionId,
+    shellVersion,
+    shellSourceSha256: sourceSha256,
+    syncedAt,
+    relaySynced,
+    publishResult,
+  };
 }

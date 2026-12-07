@@ -49,6 +49,27 @@ function el(tag, props, ...children) {
   return node;
 }
 
+function copyTextExecFallback(text) {
+  if (typeof document === 'undefined' || typeof document.execCommand !== 'function' || !document.body) {
+    return false;
+  }
+  const ta = el('textarea', {
+    value: text,
+    readOnly: true,
+    style: 'position:fixed;top:-9999px;left:-9999px;opacity:0;',
+  });
+  document.body.append(ta);
+  try {
+    ta.focus?.();
+    ta.select?.();
+    return Boolean(document.execCommand('copy'));
+  } catch {
+    return false;
+  } finally {
+    ta.remove?.();
+  }
+}
+
 function makeCopyButton(getText, { id, primary = false } = {}) {
   const btn = el('button', {
     id: id ?? '', type: 'button', className: `dsh-shell-btn${primary ? ' dsh-shell-btn-primary' : ''}`,
@@ -57,11 +78,19 @@ function makeCopyButton(getText, { id, primary = false } = {}) {
   let reset;
   btn.addEventListener('click', async () => {
     clearTimeout(reset);
+    const text = String(getText() ?? '');
     try {
-      await navigator.clipboard.writeText(getText());
+      await navigator.clipboard.writeText(text);
       btn.textContent = '已复制';
       reset = setTimeout(() => { btn.textContent = '复制命令'; }, 1800);
-    } catch { btn.textContent = '请手动复制'; }
+    } catch {
+      if (copyTextExecFallback(text)) {
+        btn.textContent = '已复制';
+        reset = setTimeout(() => { btn.textContent = '复制命令'; }, 1800);
+      } else {
+        btn.textContent = '请手动复制';
+      }
+    }
   });
   return btn;
 }
@@ -83,10 +112,12 @@ export function detectClientOS() {
   return ua.includes('win') ? 'windows' : ua.includes('mac') ? 'macos' : 'linux';
 }
 
-export function buildConnectCommand({ webId, tenantId, rebind = false } = {}) {
+export function buildConnectCommand({ webId, tenantId, ownerUserId, rebind = false, forceRebind = false } = {}) {
   const parts = ['npx --yes @tianacloud/dsh-remote@latest connect', `--app ${webId || '<appId>'}`];
   if (tenantId) parts.push(`--space ${tenantId}`);
-  if (rebind) parts.push('--rebind');
+  if (ownerUserId) parts.push(`--owner ${ownerUserId}`);
+  if (forceRebind) parts.push('--force-rebind');
+  else if (rebind) parts.push('--rebind');
   return parts.join(' ');
 }
 
@@ -99,8 +130,10 @@ export function createShellUI(rootEl) {
   let reconnectBanner = null;
   let noSwBanner = null;
   let waitStatusEl = null;
+  let offlineRefs = null;
 
   function renderCard(stateName, elements) {
+    if (stateName !== 'offline') offlineRefs = null;
     overlay.dataset.state = stateName;
     card.replaceChildren(...elements);
     if (!overlay.isConnected) {
@@ -126,8 +159,35 @@ export function createShellUI(rootEl) {
       renderCard('error', [...makeHeader('Tiana · dsh-tiana-remote', title, subtitle), btn]);
     },
 
-    showOnboarding({ webId, tenantId } = {}) {
-      const baseCmd = buildConnectCommand({ webId, tenantId });
+    showPolicyOwnerMismatch({ webId, tenantId, ownerUserId, policyOwnerUserId, onRetry } = {}) {
+      const recoverCmd = buildConnectCommand({ webId, tenantId, ownerUserId, forceRebind: true });
+      const codeBox = el(
+        'div',
+        { className: 'dsh-shell-codebox' },
+        el('code', { id: 'dsh-remote-recover-cmd', className: 'dsh-shell-code', textContent: recoverCmd }),
+        makeCopyButton(() => recoverCmd, { id: 'dsh-remote-copy-recover-cmd', primary: true }),
+      );
+      const hint = el('p', {
+        className: 'dsh-shell-sub',
+        style: 'font-size:12px;',
+        textContent: '保持本页面开启，并在本机终端使用本应用所有者账号（先执行 tiana status 确认）运行上方命令即可恢复绑定。',
+      });
+      const retryBtn = el('button', { type: 'button', className: 'dsh-shell-btn', textContent: '重新检查连接' });
+      retryBtn.addEventListener('click', () => (onRetry ? onRetry() : location.reload()), { once: true });
+      renderCard('owner-mismatch', [
+        ...makeHeader(
+          'Tiana · dsh-tiana-remote 策略归属不一致',
+          '当前云端策略被其他账号绑定，需要所有者恢复',
+          `云端策略记录的绑定账号为 ${policyOwnerUserId || '(unknown)'}，与当前应用所有者 ${ownerUserId || '(unknown)'} 不一致。为保护访问安全，Relay 已阻断连接。`,
+        ),
+        codeBox,
+        hint,
+        retryBtn,
+      ]);
+    },
+
+    showOnboarding({ webId, tenantId, ownerUserId } = {}) {
+      const baseCmd = buildConnectCommand({ webId, tenantId, ownerUserId });
       const osCommands = {
         macos: { label: 'macOS / Linux', cmd: baseCmd, hint: '需要 Node.js >= 24.9.0（推荐 fnm / nvm）。未装 DSH 将自动安装并启用双插件。' },
         windows: { label: 'Windows PowerShell', cmd: baseCmd, hint: '需要 Node.js >= 24.9.0（推荐 winget install OpenJS.NodeJS.LTS）。' },
@@ -168,20 +228,36 @@ export function createShellUI(rootEl) {
       if (waitStatusEl) waitStatusEl.textContent = `已检测到主机 "${hostName || 'DSH'}" 上线！正在进入解锁界面…`;
     },
 
-    showHostOffline({ webId, tenantId, hostName, hostId } = {}) {
+    showHostOffline({ webId, tenantId, ownerUserId, hostName, hostId } = {}) {
       const display = hostName || hostId || '本地主机';
+      const rebindCmd = buildConnectCommand({ webId, tenantId, ownerUserId, rebind: true });
+      if (overlay.dataset.state === 'offline' && offlineRefs && overlay.isConnected) {
+        offlineRefs.titleEl.textContent = `主机 "${display}" 当前不在线`;
+        offlineRefs.waitStatusEl.textContent = `正在监听主机 "${display}" 上线信号，恢复后自动连接…`;
+        offlineRefs.rebindCmd = rebindCmd;
+        offlineRefs.rebindCodeEl.textContent = rebindCmd;
+        return;
+      }
+      const header = makeHeader('Tiana · dsh-tiana-remote 主机离线', `主机 "${display}" 当前不在线`, '应用已完成绑定，但本地电脑的 DSH 远程桥尚未连接。');
       const steps = el('div', { className: 'dsh-shell-sub' },
         el('div', { textContent: '1. 在该电脑终端运行 `dsh --profile web` 启动本地服务；' }),
         el('div', { textContent: '2. 或在已运行的本地 DSH 左侧边栏打开「Tiana Link」开启远程访问开关。' }),
       );
       waitStatusEl = el('span', { textContent: `正在监听主机 "${display}" 上线信号，恢复后自动连接…` });
       const waitBar = el('div', { className: 'dsh-shell-wait' }, el('span', { className: 'dsh-shell-pulse' }), waitStatusEl);
-      const details = el('details', { className: 'dsh-shell-details' },
+      const rebindCodeEl = el('code', { id: 'dsh-remote-rebind-cmd', className: 'dsh-shell-code', textContent: rebindCmd });
+      const details = el('details', { id: 'dsh-remote-rebind-details', className: 'dsh-shell-details' },
         el('summary', { textContent: '需要将此应用换绑到另一台电脑？' }),
-        el('div', { className: 'dsh-shell-codebox', style: 'margin-top:8px;' }, el('code', { className: 'dsh-shell-code', textContent: buildConnectCommand({ webId, tenantId, rebind: true }) })),
+        el(
+          'div',
+          { className: 'dsh-shell-codebox', style: 'margin-top:8px;' },
+          rebindCodeEl,
+          makeCopyButton(() => offlineRefs?.rebindCmd ?? rebindCmd, { id: 'dsh-remote-copy-rebind-cmd', primary: true }),
+        ),
       );
+      offlineRefs = { titleEl: header[1], waitStatusEl, rebindCodeEl, rebindCmd };
       renderCard('offline', [
-        ...makeHeader('Tiana · dsh-tiana-remote 主机离线', `主机 "${display}" 当前不在线`, '应用已完成绑定，但本地电脑的 DSH 远程桥尚未连接。'),
+        ...header,
         steps, waitBar, details,
       ]);
     },

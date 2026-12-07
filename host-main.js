@@ -27,6 +27,7 @@ import {
   getTianaStatus,
   provisionTianaRemote,
   republishWebShell,
+  syncCloudWebApp,
   updateRemotePolicy,
 } from './src/tiana-cli.js';
 
@@ -249,6 +250,39 @@ export function createHostController(options = {}) {
     if (!disposed) {
       log(`[dsh-remote] E2EE active (${state.e2ee.algorithm}, key ${state.e2ee.fingerprint})`);
       log(`[dsh-remote] Remote access ready: ${state.web?.endpoint}`);
+      void checkAndAutoSyncWebShell();
+    }
+  }
+
+  let autoSyncWebInFlight = false;
+  let lastAutoSyncAttemptKey = '';
+  async function checkAndAutoSyncWebShell() {
+    if (disposed || autoSyncWebInFlight) return;
+    if (options.autoSyncWeb === false || process.env.DSH_REMOTE_AUTO_SYNC_WEB === '0') return;
+    const state = loadNormalizedRemoteState(statePath);
+    if (!isRemoteConfigured(state) || !state?.web?.id || !state?.function?.id) return;
+    const attemptKey = `${state.web.id}:${state.web.shellSourceSha256 || ''}`;
+    if (attemptKey === lastAutoSyncAttemptKey) return;
+    lastAutoSyncAttemptKey = attemptKey;
+    autoSyncWebInFlight = true;
+    try {
+      const syncFn = options.syncCloudWebApp || syncCloudWebApp;
+      const res = await syncFn({
+        statePath,
+        webId: state.web.id,
+        spaceId: state.owner?.tenantId,
+        expectedOwnerUserId: state.owner?.userId,
+        auto: true,
+        log,
+        ...(options.tianaBin ? { tianaBin: options.tianaBin } : {}),
+      });
+      if (res?.synced) {
+        log(`[dsh-remote] Automatically updated cloud Web app ${res.webId} to v${res.shellVersion}.`);
+      }
+    } catch (err) {
+      log(`[dsh-remote] Auto cloud Web app sync skipped: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      autoSyncWebInFlight = false;
     }
   }
 
@@ -542,8 +576,17 @@ export function createHostController(options = {}) {
         origin: new URL(state.web.endpoint).origin,
       });
       await updateRemotePolicy(state.function.id, policy, { log });
-      const publishResult = await republishWebShell(state, { log });
-      return { repaired: true, publishResult };
+      const syncFn = options.syncCloudWebApp || syncCloudWebApp;
+      const syncRes = await syncFn({
+        statePath,
+        webId: state.web.id,
+        spaceId: state.owner?.tenantId,
+        expectedOwnerUserId: state.owner?.userId,
+        force: true,
+        log,
+        ...(options.tianaBin ? { tianaBin: options.tianaBin } : {}),
+      });
+      return { repaired: true, publishResult: syncRes?.publishResult ?? syncRes, shellVersion: syncRes?.shellVersion };
     },
 
     async renewHostToken() {

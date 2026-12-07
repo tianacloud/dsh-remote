@@ -187,9 +187,75 @@ export function loadRemoteState(filePath = defaultStatePath()) {
   return loadRemoteStateSnapshot(filePath)?.state ?? null;
 }
 
+/**
+ * Format filesystem I/O errors with step name, target path, errno/code, and actionable hints
+ * (e.g. Linux tmpfs usrquota EDQUOT errno -122 which Node/libuv otherwise prints as "UNKNOWN: unknown error, write").
+ */
+export function formatFsStepError(err, { step, targetPath, isTemp = false } = {}) {
+  const code = typeof err?.code === 'string' ? err.code : '';
+  const errno = typeof err?.errno === 'number' ? err.errno : null;
+  const syscall = typeof err?.syscall === 'string' ? err.syscall : '';
+  const isQuota = code === 'EDQUOT' || errno === -122 || errno === -69;
+  const isNoSpace = code === 'ENOSPC' || errno === -28;
+  const isReadOnly = code === 'EROFS' || errno === -30;
+  const isPerm = code === 'EACCES' || code === 'EPERM';
+
+  let reason;
+  if (isQuota) {
+    reason = '磁盘或临时目录配额已耗尽 (EDQUOT)';
+  } else if (isNoSpace) {
+    reason = '磁盘或临时目录空间不足 (ENOSPC)';
+  } else if (isReadOnly) {
+    reason = '目标文件系统为只读 (EROFS)';
+  } else if (isPerm) {
+    reason = `目录或文件权限不足 (${code})`;
+  } else {
+    reason = err instanceof Error ? err.message : String(err);
+  }
+
+  const metaParts = [];
+  if (syscall) metaParts.push(`syscall=${syscall}`);
+  if (code) metaParts.push(`code=${code}`);
+  if (errno !== null) metaParts.push(`errno=${errno}`);
+  const metaSuffix = metaParts.length > 0 ? ` [${metaParts.join(', ')}]` : '';
+
+  const targetDir = targetPath ? dirname(targetPath) : '';
+  const lines = [
+    `步骤失败：${step || '写入文件'}`,
+    ...(targetPath ? [`目标路径：${targetPath}`] : []),
+    `失败原因：${reason}${metaSuffix}`,
+  ];
+
+  if (isQuota || isNoSpace) {
+    if (isTemp) {
+      lines.push(
+        `建议操作：请清理临时目录 "${targetDir || targetPath}"（例如 /tmp 下过期文件），或通过设置环境变量 TMPDIR=<有足够空间的目录> 后重试。`,
+      );
+    } else {
+      lines.push(
+        `建议操作：请检查目录 "${targetDir || targetPath}" 所在磁盘的剩余空间或用户配额，释放空间后重试。`,
+      );
+    }
+  } else if (isReadOnly || isPerm) {
+    lines.push(`建议操作：请检查目录 "${targetDir || targetPath}" 的读写权限或挂载状态后重试。`);
+  }
+
+  const wrapped = new Error(lines.join('\n'), { cause: err });
+  if (code) wrapped.code = code;
+  if (errno !== null) wrapped.errno = errno;
+  if (syscall) wrapped.syscall = syscall;
+  if (targetPath) wrapped.path = targetPath;
+  if (step) wrapped.step = step;
+  return wrapped;
+}
+
 export function saveRemoteState(state, filePath = defaultStatePath(), options = {}) {
   const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch (err) {
+    throw formatFsStepError(err, { step: '保存本地远程状态文件 (创建目录)', targetPath: dir });
+  }
   verifyPrivate(lstatSync(dir), 'directory');
   const next = options?.preserveUpdatedAt === true && typeof state?.updatedAt === 'string' && state.updatedAt
     ? { ...state, updatedAt: state.updatedAt }
@@ -198,14 +264,25 @@ export function saveRemoteState(state, filePath = defaultStatePath(), options = 
     ? options.rawBytes
     : `${JSON.stringify(next, null, 2)}\n`;
   const tmp = `${filePath}.tmp.${randomBytes(16).toString('hex')}`;
-  const fd = openSync(tmp, 'wx', 0o600);
+  let fd;
+  try {
+    fd = openSync(tmp, 'wx', 0o600);
+  } catch (err) {
+    throw formatFsStepError(err, { step: '保存本地远程状态文件 (创建临时状态文件)', targetPath: tmp });
+  }
   try {
     try {
       writeFileSync(fd, payload);
+    } catch (err) {
+      throw formatFsStepError(err, { step: '保存本地远程状态文件 (写入 state.json)', targetPath: tmp });
     } finally {
       closeSync(fd);
     }
-    renameSync(tmp, filePath);
+    try {
+      renameSync(tmp, filePath);
+    } catch (err) {
+      throw formatFsStepError(err, { step: '保存本地远程状态文件 (原子替换 state.json)', targetPath: filePath });
+    }
   } catch (err) {
     try { unlinkSync(tmp); } catch { /* preserve original error */ }
     throw err;
